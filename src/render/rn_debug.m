@@ -160,6 +160,7 @@ void rn_enc_end(RnCmd *cmd) {
 // The presented image is copied in the present's own blit (rn_dbg_snap_target gives the shared texture to copy into,
 // NULL when no snap is pending) and written once the queue has run that copy (rn_dbg_snap_written, after the commit)
 static int snap_left;
+void *rn_dbg_snap_copy(void *texp); void rn_dbg_snap_written_as(void *copy, const char *suffix);
 void *rn_dbg_snap_target(void *texp) {
     id<MTLTexture> t = (__bridge id<MTLTexture>)texp;
     static char trig[1024];
@@ -178,20 +179,26 @@ void *rn_dbg_snap_target(void *texp) {
     }
     if (!snap_left || !t || !copyable(t.pixelFormat)) return NULL;
     snap_left--;
+    return rn_dbg_snap_copy(texp);
+}
+// a shared texture like that one, to copy it into beside a snap (frame generation's frame, rn_swap.m)
+void *rn_dbg_snap_copy(void *texp) {
+    id<MTLTexture> t = (__bridge id<MTLTexture>)texp;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> c = [t.device newTextureWithDescriptor:d];
     rn_resident((__bridge_retained void *)c, true);
     return (__bridge void *)c;
 }
-void rn_dbg_snap_written(void *copy) {
+void rn_dbg_snap_written(void *copy) { rn_dbg_snap_written_as(copy, ""); }
+void rn_dbg_snap_written_as(void *copy, const char *suffix) {
     static id<MTLSharedEvent> ev; static uint64_t v;
     id<MTLTexture> c = (__bridge id<MTLTexture>)copy;
     if (!ev) ev = [c.device newSharedEvent];
     uint64_t at = ++v;
     rn_queue_signal((__bridge void *)ev, at);
     NSString *path = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/DOOMTheDarkAges-recomp/snap"]
-                      stringByAppendingPathComponent:[NSString stringWithFormat:@"f%d.png", (int)frames_presented]];
+                      stringByAppendingPathComponent:[NSString stringWithFormat:@"f%d%s.png", (int)frames_presented, suffix]];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if ([ev waitUntilSignaledValue:at timeoutMS:5000]) write_png(c, path);
         rn_resident(copy, false);

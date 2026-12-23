@@ -12,6 +12,7 @@
 #include "rn.h"
 #include "rn_objects.h"
 #include "rn_mtl.h"
+#include "rn_framegen.h"
 
 void *rn_dbg_snap_target(void *tex); void rn_dbg_snap_written(void *copy);   // rn_debug.m
 
@@ -112,24 +113,12 @@ uint64_t rn_swapchain_acquire(uint64_t swapchain, uint64_t semaphore, uint64_t f
 // into a drawable of its own, presented before the real one. With vsync each takes the next refresh. Without, the real
 // one waits until the generated one has been up for half the game's frame time, measured between presents without the
 // time spent here waiting for drawables (with that time in, the wait fed back into it and the game slowed down).
+// That is how it works on the engine's thread (rn_fg_threaded off); rn_framegen.m does it on a thread of its own.
 static double fg_entry, fg_blocked, fg_frame;   // this present's start, its drawable waits, the frame time (average)
 static void fg_time_present(void) {
     double now = CFAbsoluteTimeGetCurrent(), dt = fg_entry ? now - fg_entry - fg_blocked : 0;
     fg_entry = now; fg_blocked = 0;
     if (dt > 0 && dt < 0.25) fg_frame = fg_frame ? fg_frame * 0.9 + dt * 0.1 : dt;
-}
-// what reaches the screen while frame generation runs, logged every 5 seconds
-static _Atomic uint32_t fg_shown[2];   // real, generated
-static void fg_count(id<CAMetalDrawable> d, int generated) {
-    [d addPresentedHandler:^(id<MTLDrawable> dr) { if (dr.presentedTime > 0) fg_shown[generated]++; }];
-    static double t0; double now = CFAbsoluteTimeGetCurrent();
-    if (!t0) t0 = now;
-    if (now - t0 >= 5) {
-        uint32_t r = atomic_exchange(&fg_shown[0], 0), g = atomic_exchange(&fg_shown[1], 0);
-        RN_LOG("frame generation: on screen in %.1f s: %u real, %u generated (%.1f fps shown); game frame %.1f ms\n",
-               now - t0, r, g, (r + g) / (now - t0), fg_frame * 1000);
-        t0 = now;
-    }
 }
 // gen (written by gc's work) into d, then d presented; gc is committed. split: the copy on the present queue
 static void present_generated(id<CAMetalDrawable> d, id<MTLTexture> gen, void *gc, bool split) {
@@ -161,8 +150,49 @@ static void present_generated(id<CAMetalDrawable> d, id<MTLTexture> gen, void *g
         rn_cb_commit(gc);
         [q signalDrawable:d];
     }
-    fg_count(d, 1);
+    rn_fg_count((__bridge void *)d, true, fg_frame);
     [d present];
+}
+
+void *rn_sl_frame_gen(void *cb, void *backbuffer); bool rn_sl_frame_gen_on(void);   // rn_streamline.m
+
+// The generated frame and the real one (src) handed to the presenter's thread. False when there is no generated one.
+static bool present_threaded(CAMetalLayer *layer, id<MTLTexture> src) {
+    static __weak CAMetalLayer *resident_layer;
+    if (resident_layer != layer) {
+        if (@available(macOS 26.0, *)) rn_mtl_residency((__bridge void *)layer.residencySet);
+        resident_layer = layer;
+    }
+    void *cb = rn_cb_new();
+    id<MTLTexture> gen = (__bridge id<MTLTexture>)rn_sl_frame_gen(cb, (__bridge void *)src);
+    if (!gen) {
+        rn_cb_drop(cb);
+        return false;
+    }
+    void *gen_copy, *real_copy;
+    fg_blocked += rn_fg_pair((__bridge void *)src, &gen_copy, &real_copy);
+    id<MTLBlitCommandEncoder> b = (__bridge_transfer id<MTLBlitCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
+    rn_order_begin((__bridge void *)b, RN_ENC_BLIT);
+    [b copyFromTexture:gen toTexture:(__bridge id<MTLTexture>)gen_copy];
+    [b copyFromTexture:src toTexture:(__bridge id<MTLTexture>)real_copy];
+    void *snap = rn_dbg_snap_target((__bridge void *)src);   // snap-now (rn_debug.m)
+    if (snap) [b copyFromTexture:src toTexture:(__bridge id<MTLTexture>)snap];
+    extern void *rn_dbg_snap_copy(void *); extern void rn_dbg_snap_written_as(void *, const char *);
+    void *snap_gen = snap ? rn_dbg_snap_copy((__bridge void *)gen) : NULL;   // the generated frame before it: f<n>_gen.png
+    if (snap_gen) [b copyFromTexture:gen toTexture:(__bridge id<MTLTexture>)snap_gen];
+    extern void rn_dbg_stage_copy(void *), rn_dbg_stage_written(void);   // RT_RN_STAGES (rn_debug.m)
+    extern void rn_ind_frame_end(void *);                                // indirect count draws (rn_draw.m)
+    rn_dbg_stage_copy((__bridge void *)b);
+    rn_ind_frame_end((__bridge void *)b);
+    rn_order_guard((__bridge void *)b);
+    rn_order_end((__bridge void *)b, RN_ENC_BLIT);
+    [b endEncoding];
+    rn_cb_commit(cb);
+    rn_fg_show((__bridge void *)layer, fg_frame);
+    if (snap) rn_dbg_snap_written(snap);
+    if (snap_gen) rn_dbg_snap_written_as(snap_gen, "_gen");
+    rn_dbg_stage_written();
+    return true;
 }
 
 // the engine's vkQueuePresentKHR sites (queue, VkPresentInfoKHR*): each swap chain's image into its layer's next
@@ -179,11 +209,14 @@ uint64_t rn_swapchain_present(uint64_t queue, uint64_t info) {
         if (!s || idx >= s->n) continue;
         @autoreleasepool {
             CAMetalLayer *layer = (__bridge CAMetalLayer *)s->surf->layer;
+            id<MTLTexture> src = RN_OBJ(id<MTLTexture>, s->img[idx]->tex);
+            bool threaded = src && rn_fg_threaded() && rn_sl_frame_gen_on();
+            if (threaded && present_threaded(layer, src)) continue;
+            rn_fg_drain();   // (what that thread still has to show comes first)
             uint64_t t0_nd = rn_now();
             id<CAMetalDrawable> d = [layer nextDrawable];
             rn_wait_add(RN_WAIT_DRAWABLE, rn_now() - t0_nd);
             fg_blocked += (rn_now() - t0_nd) / 1e9;
-            id<MTLTexture> src = RN_OBJ(id<MTLTexture>, s->img[idx]->tex);
             if (!d || !src) {   // nothing to present into: the frame's record buffers are zeroed all the same (rn_draw.m)
                 extern void rn_ind_frame_end(void *);
                 void *cb = rn_cb_new();
@@ -209,8 +242,7 @@ uint64_t rn_swapchain_present(uint64_t queue, uint64_t info) {
                 if (pf) { if (fscanf(pf, "%d", &v) == 1 && (v != 0) != split) { split = v != 0; RN_LOG("present copy: %s (live)\n", split ? "on its own queue" : "on the main queue"); } fclose(pf); }
             }
             double hold = 0;   // frame generation without vsync: how long the generated frame stays up
-            {   // frame generation
-                extern void *rn_sl_frame_gen(void *cb, void *backbuffer);
+            if (!threaded) {   // frame generation on this thread
                 static __weak CAMetalLayer *resident_layer0;
                 if (resident_layer0 != layer) { if (@available(macOS 26.0, *)) rn_mtl_residency((__bridge void *)layer.residencySet); resident_layer0 = layer; }
                 void *gc = rn_cb_new();
@@ -220,8 +252,9 @@ uint64_t rn_swapchain_present(uint64_t queue, uint64_t info) {
                     if (!layer.displaySyncEnabled) hold = fg_frame / 2;
                     uint64_t t1 = rn_now();
                     d = [layer nextDrawable];   // (and the real frame into another)
+                    rn_wait_add(RN_WAIT_DRAWABLE, rn_now() - t1);
                     fg_blocked += (rn_now() - t1) / 1e9;
-                    if (d) fg_count(d, 0);
+                    if (d) rn_fg_count((__bridge void *)d, false, fg_frame);
                     if (!d) {   // as above, with nothing to present into
                         extern void rn_ind_frame_end(void *);
                         void *cb = rn_cb_new();

@@ -181,3 +181,5 @@
 # The toggle control's own state (F_141dcc710, rdi = control): its model's isEnabled (+0x4e0) through F_141d3c490;
 # 0 gives the disabled state. Present From Compute's control (src/menu.c menu_row_control) answers 0 here
 141dcc7a3 { extern uint64_t menu_control_enabled(uint64_t); } if (!zf && menu_control_enabled(R_rdi)) goto L_141dcc7b6;   # jne 141dcc7b6
+# the FPS counter (com_showFPS): with frame generation the frames on screen, not only the game's own (src/render/rn_framegen.m)
+1404aeafc { extern uint32_t rn_fg_fps(uint32_t); C.rcx = rn_fg_fps(rd32(R_rax + 0x60)); }   # mov ecx, [rax+60h]: "%i FPS"

@@ -338,6 +338,13 @@ static void sl_get_feature_function(CPU *c) {
 }
 
 // ---- frame generation at present (rn_swap.m) ----
+bool rn_sl_frame_gen_on(void) {   // whether the game has frame generation on
+    bool on = false;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < 4; i++) if (viewports[i].used && viewports[i].fg_mode) on = true;
+    pthread_mutex_unlock(&mu);
+    return on;
+}
 // The generated frame between the last present's and this one (id<MTLTexture>, encoded into cb), or NULL when frame
 // generation is off or this frame's inputs are missing. backbuffer: this frame with its UI, the generated frame's
 // size and format.

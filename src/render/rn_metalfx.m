@@ -5,6 +5,7 @@
 #include "rn.h"
 #include "rn_objects.h"
 #include "rn_mtl.h"
+#include "rn_pipeline.h"
 #include "rn_metalfx.h"
 #include "rt.h"
 
@@ -157,6 +158,44 @@ static id<MTLTexture> gen_copy_tex(RnMfxGen *g, int slot, id<MTLTexture> src, MT
     return t;
 }
 
+// The game's frame without its UI is linear, in 8 bits, and the presented frame is sRGB: MetalFX, which takes where the
+// two differ for UI and keeps it as it is, took all of it, and its frame was the presented one again. So the frame
+// without UI is encoded the same way, and where the presented one then matches it (but for the 8 bits' steps and the
+// game's dither) it is the presented one's own pixel: what differs is the UI alone.
+uint64_t rn_ring_gpu(uint32_t size, uint8_t **cpu);   // rn_draw.m
+static id<MTLComputePipelineState> scene_pso(void) {
+    static id<MTLComputePipelineState> pso; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device() newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct Args { texture2d<float> scene, frame; texture2d<float, access::write> out; };\n"
+            "static float3 encode(float3 v) { return select(1.055f * pow(v, 1 / 2.4f) - 0.055f, 12.92f * v, v <= 0.0031308f); }\n"
+            "static float3 decode(float3 v) { return select(pow((v + 0.055f) / 1.055f, 2.4f), v / 12.92f, v <= 0.04045f); }\n"
+            "kernel void scene(constant Args &a [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {\n"
+            "    float3 s = a.scene.read(at).rgb, f = a.frame.read(at).rgb, c = encode(s);\n"
+            "    bool same = all(abs(f - c) <= 14 / 255.0f || abs(decode(f) - s) <= 4 / 255.0f);\n"
+            "    a.out.write(float4(same ? f : c, 1), at);\n"
+            "}\n" options:nil error:&e];
+        id<MTLFunction> f = [lib newFunctionWithName:@"scene"];
+        if (f) pso = [device() newComputePipelineStateWithFunction:f error:&e];
+        if (!pso) rt_log("[metalfx] the frame without UI: %s\n", e.localizedDescription.UTF8String);
+    });
+    return pso;
+}
+static void encode_scene(void *cb, id<MTLTexture> scene, id<MTLTexture> frame, id<MTLTexture> out) {
+    void *e = rn_cb_encoder(cb, RN_ENC_COMPUTE, nil, NULL);
+    rn_order_begin(e, RN_ENC_COMPUTE);
+    uint8_t *cpu; uint64_t args = rn_ring_gpu(24, &cpu);
+    MTLResourceID tex[3] = {scene.gpuResourceID, frame.gpuResourceID, out.gpuResourceID};
+    memcpy(cpu, tex, sizeof tex);
+    rn_bind_address(e, NULL, RN_COMP, args, 0);
+    id<MTL4ComputeCommandEncoder> c = (__bridge_transfer id<MTL4ComputeCommandEncoder>)e;
+    [c setComputePipelineState:scene_pso()];
+    [c dispatchThreads:MTLSizeMake(out.width, out.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    rn_order_end(e, RN_ENC_COMPUTE);
+    [c endEncoding];
+}
+
 void *rn_mfx_gen_encode(void *cb, RnMfxGen *g, const RnMfxGenFrame *in, void *like_) {
     if (@available(macOS 26.0, *)) {
     id<MTLTexture> color = (__bridge id<MTLTexture>)in->color, ui = (__bridge id<MTLTexture>)in->ui;
@@ -201,10 +240,14 @@ void *rn_mfx_gen_encode(void *cb, RnMfxGen *g, const RnMfxGenFrame *in, void *li
         id<MTLFXFrameInterpolatorBase> fi = g->fi;
         g->cur ^= 1;
         MTLTextureUsage blit = MTLTextureUsageShaderRead;
-        id<MTLTexture> c_now = gen_copy_tex(g, G_COLOR0 + g->cur, color, fi.colorTextureUsage | blit);
+        // (only in SDR: 8 bit sRGB frames)
+        bool encode = ui && in->ui_composited && color.pixelFormat == MTLPixelFormatRGBA8Unorm && ui.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+                      (color.usage & MTLTextureUsageShaderRead) && scene_pso();
+        id<MTLTexture> c_now = gen_copy_tex(g, G_COLOR0 + g->cur, color, fi.colorTextureUsage | blit | (encode ? MTLTextureUsageShaderWrite : 0));
         id<MTLTexture> c_prev = (__bridge id<MTLTexture>)g->tex[G_COLOR0 + (g->cur ^ 1)];
         id<MTLTexture> u = ui, dz = depth, m = mv;
-        bool copy_ui = ui && (ui.usage & fi.uiTextureUsage) != fi.uiTextureUsage;
+        MTLTextureUsage ui_usage = fi.uiTextureUsage | (encode ? MTLTextureUsageShaderRead : 0);
+        bool copy_ui = ui && (ui.usage & ui_usage) != ui_usage;
         bool copy_depth = (depth.usage & fi.depthTextureUsage) != fi.depthTextureUsage;
         bool copy_mv = (mv.usage & fi.motionTextureUsage) != fi.motionTextureUsage;
         if (copy_ui) u = gen_copy_tex(g, G_UI, ui, fi.uiTextureUsage | blit);
@@ -212,12 +255,13 @@ void *rn_mfx_gen_encode(void *cb, RnMfxGen *g, const RnMfxGenFrame *in, void *li
         if (copy_mv) m = gen_copy_tex(g, G_MOTION, mv, fi.motionTextureUsage | blit);
         id<MTLBlitCommandEncoder> b = (__bridge_transfer id<MTLBlitCommandEncoder>)rn_cb_encoder(cb, RN_ENC_BLIT, nil, NULL);
         rn_order_begin((__bridge void *)b, RN_ENC_BLIT);
-        [b copyFromTexture:color toTexture:c_now];
+        if (!encode) [b copyFromTexture:color toTexture:c_now];
         if (copy_ui) [b copyFromTexture:ui toTexture:u];
         if (copy_depth) [b copyFromTexture:depth toTexture:dz];
         if (copy_mv) [b copyFromTexture:mv toTexture:m];
         rn_order_end((__bridge void *)b, RN_ENC_BLIT);
         [b endEncoding];
+        if (encode) encode_scene(cb, color, u, c_now);
         bool reset = in->reset || !g->history || !c_prev;
         g->history = true;
         if (reset) { static int said; if (said++ < 4) rt_log("[metalfx] frame interpolation: no history (%s)\n", in->reset ? "the game's reset" : "first frame"); }
