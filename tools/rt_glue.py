@@ -42,7 +42,7 @@ PRELUDE = """#include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
 using namespace raytracing;
-struct RtCtx { ulong raygen, miss, miss_stride, hit, hit_stride; uint size_x, size_y, size_z, ngroup; };   // rn_rt.m's
+struct RtCtx { ulong raygen, miss, miss_stride, hit, hit_stride; uint size_x, size_y, size_z, ngroup; ulong as_id[4], as_ci[4]; };   // rn_rt.m's
 struct RtSets;
 // the hit / miss shaders' interface: the inputs and the payload (12 bytes at most) by value (RtVals)
 #define RT_FIELDS \
@@ -50,10 +50,18 @@ struct RtSets;
     float RayTmin, RayTmax, HitT; uint PrimitiveId, InstanceCustomIndex, InstanceId, InstanceIndex, GeometryIndex, HitKind, IncomingRayFlags; \
     float2 bary; bool ignored; uint gl_SubgroupSize, gl_SubgroupInvocationID;
 struct RtVals { RT_FIELDS uint4 payload; };
+// An index into field w of a set, limited to the buffer bound there (0 when it is past the end): the renderer puts the
+// buffers' lengths in front of the set (rn_draw.m, set_head). The hit shaders find a mesh's indices through a table the
+// engine is still filling in when a scene appears, and an entry not written yet sends the read gigabytes away. A
+// Windows driver bounds such a read; here it can fault the GPU, which ends the game.
+template<typename T> static inline T rt_ix(T i, ulong set, uint w, uint stride) {
+    uint n = *reinterpret_cast<device const uint*>(set - 4ul * (w + 1u)) / stride;
+    return i < T(0) || uint(i) >= n ? T(0) : i;
+}
 struct RtFnTab {};   // (the hit / miss shaders: rt_dispatch, one copy of each, not inlined per trace)
 static void rt_dispatch(int m, thread RtVals& c, ulong rec, ulong sets);
 struct RtHitIn { RT_FIELDS thread void* payload; device const RtSets* sets; };
-struct RtIn { RT_FIELDS thread void* payload; device const RtSets* sets; constant RtCtx* ctx; device const int4* groups; };
+struct RtIn { RT_FIELDS thread void* payload; device const RtSets* sets; constant RtCtx* ctx; device const int4* groups; ulong as_id; };
 template<typename A, typename B> static inline void rt_copy(thread A& a, thread const B& b) {
     a.LaunchId = b.LaunchId; a.LaunchSize = b.LaunchSize; a.WorldRayOrigin = b.WorldRayOrigin; a.WorldRayDirection = b.WorldRayDirection;
     a.ObjectRayOrigin = b.ObjectRayOrigin; a.ObjectRayDirection = b.ObjectRayDirection; a.RayTmin = b.RayTmin; a.RayTmax = b.RayTmax;
@@ -108,6 +116,12 @@ static void rt_trace(thread RtIn& in, RtFnTab fns, acceleration_structure<instan
     RtIn h = in;
     h.WorldRayOrigin = o; h.WorldRayDirection = d; h.RayTmin = tmin; h.IncomingRayFlags = flags; h.payload = payload;
 
+    // Vulkan's custom index: Metal's one user value holds the hit group offset, so it comes from the table behind the
+    // instances of the structure this ray runs through, by instance id (rn_rt.m: rn_accel_ci)
+    device const uint* custom = nullptr;
+    for (uint k = 0; k < 4u && !custom; k++)
+        if (in.as_id && in.ctx->as_id[k] == in.as_id) custom = reinterpret_cast<device const uint*>(in.ctx->as_ci[k]);
+
     // Candidates are the triangles that are not opaque. A hit group's any hit shader accepts or ignores each (what it
     // wrote to the payload stays either way); a group without one accepts.
     while (q.next()) {
@@ -118,6 +132,7 @@ static void rt_trace(thread RtIn& in, RtFnTab fns, acceleration_structure<instan
             h.RayTmax = h.HitT = q.get_candidate_triangle_distance();
             h.PrimitiveId = q.get_candidate_primitive_id(); h.GeometryIndex = q.get_candidate_geometry_id();
             h.InstanceId = h.InstanceIndex = q.get_candidate_instance_id();
+            h.InstanceCustomIndex = custom ? custom[h.InstanceId] : 0u;
             h.bary = q.get_candidate_triangle_barycentric_coord();
             h.HitKind = q.is_candidate_triangle_front_facing() ? 0xFEu : 0xFFu;
             if (rt_run(any, h, rec, payload, size)) continue;
@@ -140,6 +155,7 @@ static void rt_trace(thread RtIn& in, RtFnTab fns, acceleration_structure<instan
     h.RayTmax = h.HitT = q.get_committed_distance();
     h.PrimitiveId = q.get_committed_primitive_id(); h.GeometryIndex = q.get_committed_geometry_id();
     h.InstanceId = h.InstanceIndex = q.get_committed_instance_id();
+    h.InstanceCustomIndex = custom ? custom[h.InstanceId] : 0u;
     h.bary = q.get_committed_triangle_barycentric_coord();
     h.HitKind = q.is_committed_triangle_front_facing() ? 0xFEu : 0xFFu;
     rt_run(closest, h, rec, payload, size);
@@ -176,8 +192,45 @@ def call_args(h, k, params):
         raise ValueError('entry parameter not handled: ' + p)
     return out
 
+def field_ids(text):
+    """a module's argument buffer fields: (set, member) -> its [[id]], which is its 8-byte slot in the set"""
+    ids = {}
+    for s in re.finditer(r'struct spvDescriptorSetBuffer(\d)\s*\{(.*?)\n\};', text, re.S):
+        for m in re.finditer(r'(m_\d+) \[\[id\((\d+)\)\]\]', s[2]):
+            ids[s[1], m[1]] = int(m[2])
+    return ids
+
+def limit_reads(text):
+    """a module's reads through its sets' buffers: _rn_ix (shaders.py) becomes rt_ix, which knows the buffer's length"""
+    ids, out, at = field_ids(text), [], 0
+    for m in re.finditer(r'(\(\*spvDescriptorSet(\d)\.(m_\d+)\)\._m0\[)_rn_ix\(', text):
+        depth, end = 1, m.end()
+        while depth:
+            depth += {'(': 1, ')': -1}.get(text[end], 0)
+            end += 1
+        index, field = text[m.end():end - 1], ids[m[2], m[3]]
+        if field >= 64: raise ValueError('field %d has no length in front of the set (rn_draw.m, SET_HEAD)' % field)
+        if m.start() < at or re.search(r'\._m0\[_rn_ix\(', index): raise ValueError('a limited read inside another\'s index')
+        out += [text[at:m.start()], '%srt_ix(%s, reinterpret_cast<ulong>(&spvDescriptorSet%s), %du, uint(sizeof(%s0])))'
+                % (m[1], index, m[2], field, m[1])]
+        at = end
+    return ''.join(out) + text[at:]
+
+def name_structure(text):
+    """a raygen's traces: rtin.as_id is the structure each runs through (its resource id, as the set holds it)"""
+    ids = field_ids(text)
+    calls = len(re.findall(r'(?<!void )(?<!::)\brt_trace_\d+\(', text))
+    def name(m):
+        ind, call, s, member = m.groups()
+        return ('%srtin.as_id = reinterpret_cast<device const ulong*>(reinterpret_cast<ulong>(&spvDescriptorSet%s))[%d];\n%s%s'
+                % (ind, s, ids[s, member], ind, call))
+    text, n = re.subn(r'^( *)(rt_trace_\d+\(rtin, rtfns, spvDescriptorSet(\d)\.(m_\d+),)', name, text, flags=re.M)
+    if n != calls: raise ValueError('%d of %d traces name their structure' % (n, calls))
+    return text
+
 def generate(mods):
     """mods: [(hash, stage, namespace text, entry params, sets used)], in module index order -> rt.metal"""
+    mods = [(m[0], m[1], limit_reads(name_structure(m[2]))) + tuple(m[3:]) for m in mods]
     parts = [PRELUDE] + [m[2] for m in mods]
     # every module's argument buffers, 8 sets a module: member s<k>_<set> (the renderer writes the addresses)
     fields = []

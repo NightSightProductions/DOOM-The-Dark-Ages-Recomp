@@ -1011,7 +1011,7 @@ void I_vulkan_1_dll_vkCmdBindDescriptorSets(CPU *c) {
 //   buffer 1   RtCtx: the table regions, the launch size
 //   buffer 2   the pipeline's groups: {closest hit, any hit, general} module indices
 uint64_t rn_rt_set(void *enc, const RnShaderInfo *si, uint32_t s, RnSet *set);   // rn_draw.m
-typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; } RtCtx;   // rt.metal's
+typedef struct RtCtx { uint64_t raygen, miss, miss_stride, hit, hit_stride; uint32_t size_x, size_y, size_z, ngroup; uint64_t as_id[4], as_ci[4]; } RtCtx;   // rt.metal's
 
 static int module_index(RnShader *s) {
     RnShaderInfo *si = s ? rn_shader_info(s->hash) : NULL;
@@ -1128,6 +1128,19 @@ void I_vulkan_1_dll_vkCmdTraceRaysKHR(CPU *c) {
         free(done);
         id<MTLBuffer> ring = (__bridge id<MTLBuffer>)rn_ring_buffer();
         RtCtx ctx = {rg->deviceAddress, ms ? ms->deviceAddress : 0, ms ? ms->stride : 0, ht ? ht->deviceAddress : 0, ht ? ht->stride : 0, w, h, d, rp->ngroup};
+        // the custom index table of each structure the raygens can trace, by the resource id their sets hold
+        uint32_t nas = 0;
+        for (uint32_t s = 0; s < 8; s++) {
+            RnSet *set = cmd->rt_sets[s];
+            for (uint32_t k = 0; set && k < set->nslot && nas < 4; k++) {
+                const RnSlot *sl = &set->slot[k];
+                if (sl->type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR || !sl->obj) continue;
+                void *mtl;
+                ctx.as_id[nas] = rn_accel_rid(sl->obj, &mtl);
+                ctx.as_ci[nas] = rn_accel_ci(sl->obj);
+                nas++;
+            }
+        }
         [e setComputePipelineState:pso];
         rn_bind_buffer((__bridge void *)e, cmd->at, RN_COMP, ring, table - ring.gpuAddress, 0);
         rn_bind_bytes((__bridge void *)e, cmd->at, RN_COMP, &ctx, sizeof ctx, 1);

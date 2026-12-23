@@ -162,8 +162,11 @@ bool rn_encode_only(void) {
     return v;
 }
 static void cb_commit(void *cb, bool present);
-void rn_cb_commit(void *cb) { cb_commit(cb, false); }
-void rn_cb_commit_present(void *cb) { cb_commit(cb, true); }   // on the present queue
+// The engine's threads have no autorelease pool, and what lands in one there is never released. rt_cb_hook's use of
+// -contents autoreleases the buffer (ARC keeps the owner of an inner pointer alive that way): without a pool here every
+// table of a ray traced frame stayed allocated, some 1 GB a minute.
+void rn_cb_commit(void *cb) { @autoreleasepool { cb_commit(cb, false); } }
+void rn_cb_commit_present(void *cb) { @autoreleasepool { cb_commit(cb, true); } }   // on the present queue
 static void cb_commit(void *cb, bool present) {
     if (!cb) return;
     rn_count_add(0);
@@ -237,10 +240,12 @@ static void cb_commit(void *cb, bool present) {
 }
 void rn_cb_drop(void *cb) {
     if (!cb) return;
-    if (rn_cb_hook) rn_cb_hook(cb, false);
-    RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
-    [w->cb endCommandBuffer];
-    recycle(w);
+    @autoreleasepool {
+        if (rn_cb_hook) rn_cb_hook(cb, false);
+        RnCB4 *w = (__bridge_transfer RnCB4 *)cb;
+        [w->cb endCommandBuffer];
+        recycle(w);
+    }
 }
 void rn_queue_signal(void *event, uint64_t value) {
     [q4 signalEvent:RN_OBJ(id<MTLSharedEvent>, event) value:value];

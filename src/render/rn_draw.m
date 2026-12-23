@@ -284,6 +284,32 @@ static uint32_t set_bytes(const RnShaderInfo *si, uint32_t s, const RnSet *set) 
 typedef struct BigSet { RnSet *set; uint64_t sig, version, used; void *buf; uint32_t size; } BigSet;
 static uint32_t set_bytes(const RnShaderInfo *si, uint32_t s, const RnSet *set);
 #define NBIG 512
+// In front of a set's argument buffer: how many bytes each field's buffer holds from the slot's offset, a word a field
+// going down from the set (the ray tracing shaders limit their reads to it: tools/rt_glue.py, rt_ix)
+#define SET_HEAD 256
+static void set_head(uint8_t *cpu, const RnShaderInfo *si, uint32_t s, const RnSet *set) {
+    const uint32_t nword = SET_HEAD / 4;
+    uint32_t *head = (uint32_t *)cpu;
+    for (uint32_t w = 1; w <= nword; w++) head[-(int)w] = 1u << 20;   // nil_buf's length
+    for (uint32_t f = 0; f < si->nfield; f++) {
+        const RnField *fl = &si->field[f];
+        if (fl->set != s || (fl->kind != 'b' && fl->kind != 'B')) continue;
+        uint32_t base = rn_slot_of(set->layout, fl->binding, 0, set->nslot);
+        if (base == UINT32_MAX) continue;
+        for (uint32_t k = 0; k < MAX(fl->count, 1u) && base + k < set->nslot && fl->offset / 8 + k < nword; k++) {
+            const RnSlot *sl = &set->slot[base + k];
+            uint64_t bytes;
+            if (sl->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) bytes = UINT32_MAX;
+            else {
+                const RnBuffer *b = sl->obj;
+                if (!b || !b->mtl) continue;
+                bytes = b->size > sl->offset ? b->size - sl->offset : 0;
+                if (sl->range && sl->range != VK_WHOLE_SIZE) bytes = MIN(bytes, sl->range);
+            }
+            head[-(int)(fl->offset / 8 + k + 1)] = (uint32_t)MIN(bytes, (uint64_t)UINT32_MAX);
+        }
+    }
+}
 static BigSet big[NBIG];
 // bumped (under big_mu) whenever a cached buffer is retired: the per-thread caches drop what they hold, since a
 // retired buffer is freed later and its memory can come back as another set's table
@@ -331,7 +357,7 @@ static void *big_set_locked(const RnShaderInfo *si, uint32_t s, RnSet *set, uint
         e = lru;
         if (e->buf) { rn_defer_retire(e->buf); e->buf = NULL; __atomic_add_fetch(&big_epoch, 1, __ATOMIC_RELEASE); }
         uint32_t size = set_bytes(si, s, set);
-        id<MTLBuffer> b = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:size options:MTLResourceStorageModeShared |
+        id<MTLBuffer> b = [RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:SET_HEAD + size options:MTLResourceStorageModeShared |
                            MTLResourceCPUCacheModeWriteCombined | MTLResourceHazardTrackingModeUntracked];
         *e = (BigSet){set, sig, ~0ull, 0, RN_RETAIN(b), size};
         rn_resident(e->buf, true);
@@ -340,13 +366,17 @@ static void *big_set_locked(const RnShaderInfo *si, uint32_t s, RnSet *set, uint
         if (e->version != ~0ull) {
             // command buffers recorded or in flight read the old table: the new one is encoded into a fresh buffer
             rn_defer_retire(e->buf); e->buf = NULL; __atomic_add_fetch(&big_epoch, 1, __ATOMIC_RELEASE);
-            e->buf = RN_RETAIN([RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:e->size options:MTLResourceStorageModeShared |
+            e->buf = RN_RETAIN([RN_OBJ(id<MTLDevice>, rn_gpu.mtl) newBufferWithLength:SET_HEAD + e->size options:MTLResourceStorageModeShared |
                                 MTLResourceCPUCacheModeWriteCombined | MTLResourceHazardTrackingModeUntracked]);
             rn_resident(e->buf, true);
         }
         e->version = set->version;
         uint64_t t0 = rn_now();
-        encode_set(RN_OBJ(id<MTLBuffer>, e->buf).contents, e->size, si, s, set);
+        @autoreleasepool {   // -contents autoreleases the buffer, and the engine's threads have no pool
+            uint8_t *cpu = (uint8_t *)RN_OBJ(id<MTLBuffer>, e->buf).contents + SET_HEAD;
+            encode_set(cpu, e->size, si, s, set);
+            set_head(cpu, si, s, set);
+        }
         rn_big_ns += rn_now() - t0; rn_big_n++; rn_big_bytes += e->size;
     }
     e->used = ++big_clock;
@@ -381,8 +411,10 @@ static void bind_sets(id<MTLCommandEncoder> __unsafe_unretained e, void **tabs, 
         RnSet *set = s < nset ? sets[s] : NULL;
         id<MTLBuffer> __unsafe_unretained buf; uint64_t at = 0;   // owned by the ring / big-set cache: no retain per draw
         uint32_t size = set_bytes(si, s, set);
-        if (set && size > BIG_SET) buf = (__bridge id<MTLBuffer>)big_set(si, s, set);
-        else {
+        if (set && size > BIG_SET) {
+            buf = (__bridge id<MTLBuffer>)big_set(si, s, set);
+            at = SET_HEAD;
+        } else {
             uint8_t *cpu; at = ring_alloc(size, &cpu, &buf);
             if (!si->set_gaps[s]) {   // fields the reflection couldn't map still take space: those bytes must read 0
                 uint64_t covered = 0;
@@ -407,12 +439,16 @@ uint64_t rn_rt_set(void *encp, const RnShaderInfo *si, uint32_t s, RnSet *set) {
     uint32_t size = set_bytes(si, s, set);
     if (set && size > BIG_SET) {
         id<MTLBuffer> __unsafe_unretained b = (__bridge id<MTLBuffer>)big_set(si, s, set);
-        return b.gpuAddress;
+        return b.gpuAddress + SET_HEAD;
     }
     uint8_t *cpu; id<MTLBuffer> __unsafe_unretained rb;
-    uint64_t at = ring_alloc(size, &cpu, &rb);
-    memset(cpu, 0, size);
-    if (set) encode_set(cpu, size, si, s, set);
+    uint64_t at = ring_alloc(SET_HEAD + size, &cpu, &rb) + SET_HEAD;
+    memset(cpu, 0, SET_HEAD + size);
+    cpu += SET_HEAD;
+    if (set) {
+        encode_set(cpu, size, si, s, set);
+        set_head(cpu, si, s, set);
+    }
     return ring_address(rb, at);
 }
 
